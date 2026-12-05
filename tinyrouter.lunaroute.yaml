@@ -4,6 +4,7 @@ server:
   api_key: "${TINYROUTER_API_KEY}"
   protect_observability: true
   idle_timeout_seconds: 0
+  max_body_bytes: 33554432
 
 routing:
   retries: 9
@@ -13,6 +14,24 @@ routing:
   respect_retry_after: true
   require_retry_after_for_429: true
   startup_timeout_ms: 1200000
+  default_provider: lunaroute
+  passthrough:
+    provider: lunaroute
+    get:
+      - /v1/models
+      - /v1/codex/models
+      - /v1/embeddings/models
+      - /v1/rerank/models
+      - /v1/images/models
+      - /v1/audio/transcriptions/models
+    post:
+      - /v1/completions
+      - /v1/embeddings
+      - /v1/rerank
+      - /v1/audio/transcriptions
+      - /v1/systemone
+      - /v1/images/generations
+      - /v1/images/edits
 
 providers:
   lunaroute:
@@ -22,7 +41,3 @@ providers:
     timeout_ms: 270000
     stream_usage: forward
     retry_before_first_byte: true
-
-routes:
-  glm-5.3:
-    - lunaroute/glm-5.3

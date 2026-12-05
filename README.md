@@ -22,7 +22,7 @@ bun install --frozen-lockfile
 bun run start:lunaroute
 ```
 
-Set your OpenAI-compatible client's base URL to `http://127.0.0.1:8080/v1`, API key to `TINYROUTER_API_KEY`, and model to `glm-5.3`. For another model, use `lunaroute/<model-id>` or add an alias to [the LunaRoute profile](tinyrouter.lunaroute.yaml) to advertise it in `/v1/models`. The gateway serves Chat Completions and Responses with streaming and non-streaming support.
+Set your OpenAI-compatible client's base URL to `http://127.0.0.1:8080/v1` and API key to `TINYROUTER_API_KEY`. The live `GET /v1/models` response preserves LunaRoute's model IDs, capabilities, and context limits. Use the exact model ID in Chat Completions and Responses. The [LunaRoute profile](tinyrouter.lunaroute.yaml) also forwards the Codex, embeddings, rerank, image, and transcription catalogs and the corresponding model endpoints, including System One for decision models. LunaRoute determines which models work on each endpoint. [LunaRoute Models API](https://docs.lunaroute.com/api/models/)
 
 ```sh
 curl -N http://127.0.0.1:8080/v1/chat/completions \
@@ -31,7 +31,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"glm-5.3","messages":[{"role":"user","content":"Say hello."}],"stream":true}'
 ```
 
-The curl example expects the local key in your shell environment. The profile tries up to ten times, sequentially, on transient HTTP failures, transport errors, or a successful status with a body that never starts. Automatic backoff grows from 250–500 ms to a maximum of 15 seconds, with jitter. LunaRoute's `Retry-After` can extend that delay, and a 429 without a valid `Retry-After` ends the request. The latter covers LunaRoute's documented BYOK spend-cap refusals. [LunaRoute errors and rate limits](https://docs.lunaroute.com/api/errors/)
+The curl example expects the local key in your shell environment. For Chat Completions and Responses, the profile tries up to ten times, sequentially, on transient HTTP failures, transport errors, or a successful status with a body that never starts. Automatic backoff grows from 250–500 ms to a maximum of 15 seconds, with jitter. LunaRoute's `Retry-After` can extend that delay, and a 429 without a valid `Retry-After` ends the request. The latter covers LunaRoute's documented BYOK spend-cap refusals. Passthrough endpoints return the upstream result of a single attempt. [LunaRoute errors and rate limits](https://docs.lunaroute.com/api/errors/)
 
 Each attempt has 4½ minutes for headers and the first body bytes. The startup phase, including all retries and backoff, has a 20-minute budget. After the first bytes, the gateway gives each gap between chunks up to 4½ minutes, and that answer is never replayed. Set your client's timeout high enough for the startup budget plus generation and disable its automatic retries if you want the gateway to own retry timing.
 

@@ -103,6 +103,10 @@ When `retries` is greater than zero, TinyRouter waits before retrying the same t
 
 `startup_timeout_ms` bounds time spent starting a response across attempts and backoff. It defaults to no overall startup limit. For `openai-compatible` providers, `retry_before_first_byte: true` also waits for the first nonempty body chunk within the attempt's startup timeout. An empty, broken, or stalled body before that chunk can trigger a new attempt. After that chunk arrives, the provider's normal body idle timeout applies.
 
+`routing.default_provider` accepts a configured provider name and sends model IDs there verbatim after checking configured aliases and explicit `provider/model` IDs.
+
+`routing.passthrough` sends exact paths from `get` and `post` to one configured `openai-compatible` provider. The gateway authenticates callers first and uses the provider's configured credentials upstream. For example, `get: ["/v1/models"]` serves the live upstream catalog. These requests go upstream once, preserve body bytes, and retain upstream status codes and `Retry-After` headers. POST passthrough requires a caller without a gateway budget and a gateway without request filters.
+
 Use `tinyrouter --check --config tinyrouter.yaml` to validate a file. `--print-config` shows the resolved configuration with API keys redacted.
 
 # Prices and cost

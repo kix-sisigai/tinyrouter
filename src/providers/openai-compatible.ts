@@ -25,14 +25,39 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
     this.timeoutMs = config.timeout_ms;
   }
 
-  #post(path: string, body: object, signal: AbortSignal): Request {
+  #headers(): Headers {
     const headers = new Headers(this.config.headers);
-    headers.set("content-type", "application/json");
     if (this.config.api_key !== undefined) headers.set("authorization", `Bearer ${this.config.api_key}`);
+    return headers;
+  }
+
+  #post(path: string, body: object, signal: AbortSignal): Request {
+    const headers = this.#headers();
+    headers.set("content-type", "application/json");
     return new Request(joinUrl(this.config.base_url, path), {
       method: "POST",
       headers,
       body: JSON.stringify(body),
+      signal,
+    });
+  }
+
+  createPassthroughRequest(
+    request: Request,
+    body: Uint8Array<ArrayBuffer> | undefined,
+    signal: AbortSignal,
+  ): Request {
+    const { pathname, search } = new URL(request.url);
+    const headers = this.#headers();
+    for (const name of ["accept", "content-type", "idempotency-key"]) {
+      const value = request.headers.get(name);
+      if (value !== null) headers.set(name, value);
+    }
+    return new Request(joinUrl(this.config.base_url, pathname.slice("/v1/".length) + search), {
+      method: request.method,
+      headers,
+      ...(body === undefined ? {} : { body }),
+      redirect: "error",
       signal,
     });
   }

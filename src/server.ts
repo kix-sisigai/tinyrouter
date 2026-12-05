@@ -168,7 +168,11 @@ function bodyTooLarge(maxBytes: number): GatewayError {
   });
 }
 
-async function readBody(request: Request, maxBytes: number, idleMs: number): Promise<unknown> {
+async function readBodyBytes(
+  request: Request,
+  maxBytes: number,
+  idleMs: number,
+): Promise<Buffer<ArrayBuffer>> {
   const declaredLength = request.headers.get("content-length");
   if (declaredLength !== null && Number(declaredLength) > maxBytes) {
     throw bodyTooLarge(maxBytes);
@@ -233,9 +237,13 @@ async function readBody(request: Request, maxBytes: number, idleMs: number): Pro
     }
   }
 
-  const text = Buffer.concat(chunks).toString("utf8");
+  return Buffer.concat(chunks);
+}
+
+async function readBody(request: Request, maxBytes: number, idleMs: number): Promise<unknown> {
+  const body = await readBodyBytes(request, maxBytes, idleMs);
   try {
-    return JSON.parse(text) as unknown;
+    return JSON.parse(body.toString("utf8")) as unknown;
   } catch (error) {
     throw new GatewayError({
       message: "Request body must be valid JSON.",
@@ -541,6 +549,42 @@ export function createGateway(
         { caller: name, ...spend, since: ledger.since },
         { headers: { "cache-control": "no-store", "x-request-id": id } },
       );
+    }
+
+    const passthrough = config.routing.passthrough;
+    const rawPost = request.method === "POST" && passthrough?.post.includes(url.pathname);
+    if (
+      passthrough !== undefined &&
+      (rawPost || (request.method === "GET" && passthrough.get.includes(url.pathname)))
+    ) {
+      metrics.requestStarted();
+      let status = "500";
+      try {
+        const account = caller?.caller ?? caller?.client;
+        if (
+          rawPost &&
+          (config.server.require_budget || (account !== undefined && ledger.hasBudget(account)))
+        ) {
+          throw new GatewayError({
+            message: "This endpoint cannot be used with a gateway budget.",
+            status: 402,
+            type: "insufficient_quota",
+          });
+        }
+        const body = rawPost
+          ? await readBodyBytes(request, config.server.max_body_bytes, config.server.body_timeout_ms)
+          : undefined;
+        const response = await router.passthrough(passthrough.provider, request, body);
+        status = String(response.status);
+        response.headers.set("x-request-id", id);
+        return withCors(response, shared);
+      } catch (error) {
+        if (!(error instanceof GatewayError)) return withCors(unknownErrorResponse(id), shared);
+        status = String(error.status);
+        return withCors(errorResponse(error, id), shared);
+      } finally {
+        metrics.requestFinished({ provider: passthrough.provider, model: "unknown", status });
+      }
     }
 
     if (url.pathname === "/v1/models" && request.method === "GET") {

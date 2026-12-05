@@ -10,6 +10,11 @@ export interface ProviderAdapter {
   createRequest(input: ChatCompletionRequest, model: string, signal: AbortSignal): Request;
   normalizeResponse(response: Response, input: ChatCompletionRequest, model: string): Promise<Response>;
   parseError(response: Response): Promise<GatewayError>;
+  createPassthroughRequest?(
+    request: Request,
+    body: Uint8Array<ArrayBuffer> | undefined,
+    signal: AbortSignal,
+  ): Request;
   // Present only on an adapter whose provider speaks the Responses API
   // itself. The rest would need a translation TinyRouter does not have, so
   // their targets are skipped for /v1/responses.

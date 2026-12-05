@@ -5,7 +5,7 @@ import { clientClosedRequest, GatewayError } from "./errors.ts";
 import { bytesToTokens, estimatePromptTokens, estimateResponsesPromptTokens } from "./estimate.ts";
 import { createRouteFilterChain, filtersForProvider } from "./filters.ts";
 import type { Metrics } from "./metrics.ts";
-import { type ProviderAdapter, unsupportedEndpoint } from "./providers/provider.ts";
+import { type ProviderAdapter, responseHeaders, unsupportedEndpoint } from "./providers/provider.ts";
 import { assertSupportedRequirements } from "./providers/requirements.ts";
 import { waitForFirstByte, withStallTimeout } from "./sse.ts";
 import type {
@@ -192,10 +192,22 @@ export class Router {
   }
 
   resolve(modelOrAlias: string): ResolvedTarget[] {
-    const route = this.config.routes[modelOrAlias];
+    const route = Object.hasOwn(this.config.routes, modelOrAlias)
+      ? this.config.routes[modelOrAlias]
+      : undefined;
     if (route !== undefined) return route.map(splitTarget);
 
     const slash = modelOrAlias.indexOf("/");
+    if (slash > 0 && slash < modelOrAlias.length - 1) {
+      const target = splitTarget(modelOrAlias);
+      if (this.adapters.has(target.providerId)) return [target];
+    }
+    const defaultProvider = this.config.routing.default_provider;
+    if (defaultProvider !== undefined) {
+      return [
+        { providerId: defaultProvider, model: modelOrAlias, label: `${defaultProvider}/${modelOrAlias}` },
+      ];
+    }
     if (slash < 1 || slash === modelOrAlias.length - 1) {
       throw new GatewayError({
         message: `Unknown model or route '${modelOrAlias}'.`,
@@ -204,16 +216,45 @@ export class Router {
         code: "model_not_found",
       });
     }
-    const target = splitTarget(modelOrAlias);
-    if (!this.adapters.has(target.providerId)) {
+    throw new GatewayError({
+      message: `Unknown provider '${modelOrAlias.slice(0, slash)}'.`,
+      status: 404,
+      type: "model_not_found",
+      code: "provider_not_found",
+    });
+  }
+
+  async passthrough(provider: string, request: Request, body?: Uint8Array<ArrayBuffer>): Promise<Response> {
+    const adapter = this.adapters.get(provider);
+    if (adapter?.createPassthroughRequest === undefined)
+      throw unsupportedEndpoint("openai-compatible", new URL(request.url).pathname);
+    const controller = new AbortController();
+    const signal = AbortSignal.any([request.signal, controller.signal]);
+    const timer = setTimeout(() => controller.abort(), adapter.timeoutMs);
+    try {
+      signal.throwIfAborted();
+      const upstream = await this.fetchFn(adapter.createPassthroughRequest(request, body, signal));
+      signal.throwIfAborted();
+      const headers = responseHeaders(
+        upstream.headers.get("content-type") ?? "application/octet-stream",
+        upstream.headers,
+      );
+      const retryAfter = upstream.headers.get("retry-after");
+      if (retryAfter !== null) headers.set("retry-after", retryAfter);
+      const response = new Response(upstream.body, { status: upstream.status, headers });
+      return watchStall(response, adapter.timeoutMs, controller, () => {});
+    } catch (error) {
+      if (request.signal.aborted) throw clientClosedRequest(error);
+      const timedOut = controller.signal.aborted;
       throw new GatewayError({
-        message: `Unknown provider '${target.providerId}'.`,
-        status: 404,
-        type: "model_not_found",
-        code: "provider_not_found",
+        message: timedOut ? `Provider '${provider}' timed out.` : `Could not reach provider '${provider}'.`,
+        status: timedOut ? 504 : 502,
+        type: timedOut ? "provider_timeout_error" : "provider_error",
+        cause: error,
       });
+    } finally {
+      clearTimeout(timer);
     }
-    return [target];
   }
 
   // Answered from the breaker at the moment it is asked, never stored: a

@@ -12,6 +12,75 @@ const chat = {
   messages: [{ role: "user" as const, content: "Hello" }],
 };
 
+test("LunaRoute serves the live catalog and routes unfamiliar IDs verbatim", async () => {
+  const settings = config();
+  const models = {
+    object: "list",
+    data: [{ id: "namespace/new-model", context_window: 123_456, capabilities: { vision: true } }],
+  };
+  const gateway = createGateway(settings, {
+    fetch: async (request) => {
+      expect(request.headers.get("authorization")).toBe("Bearer lr_test");
+      if (request.method === "GET") {
+        expect(request.url).toBe("https://gw.lunaroute.com/v1/models");
+        return Response.json(models);
+      }
+      expect(request.url).toBe("https://gw.lunaroute.com/v1/chat/completions");
+      expect(await request.json()).toMatchObject({ model: "namespace/new-model" });
+      return Response.json({ id: "chat_ok", choices: [] });
+    },
+    logger: { log() {} },
+  });
+  const url = "http://localhost/v1/models";
+  expect((await gateway.fetch(new Request(url))).status).toBe(401);
+  const headers = { authorization: "Bearer local-test", "content-type": "application/json" };
+  const catalog = await gateway.fetch(new Request(url, { headers }));
+  expect(await catalog.json()).toEqual(models);
+  const completion = await gateway.fetch(
+    new Request("http://localhost/v1/chat/completions", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ ...chat, model: models.data[0]?.id }),
+    }),
+  );
+  expect(completion.status).toBe(200);
+});
+
+test("LunaRoute preserves multipart inference bodies and upstream errors", async () => {
+  const form = new FormData();
+  form.set("model", "whisper-large-v3");
+  form.set("file", new Blob([new Uint8Array([0, 255, 10])], { type: "audio/wav" }), "clip.wav");
+  const gateway = createGateway(config(), {
+    fetch: async (request) => {
+      expect(request.url).toBe("https://gw.lunaroute.com/v1/audio/transcriptions");
+      expect(request.headers.get("authorization")).toBe("Bearer lr_test");
+      const received = await request.formData();
+      const file = received.get("file");
+      if (!(file instanceof Blob)) throw new Error("Missing audio");
+      expect(received.get("model")).toBe("whisper-large-v3");
+      expect(new Uint8Array(await file.arrayBuffer())).toEqual(new Uint8Array([0, 255, 10]));
+      return Response.json(
+        { error: { code: "audio_lanes_exhausted" } },
+        {
+          status: 429,
+          headers: { "retry-after": "1" },
+        },
+      );
+    },
+    logger: { log() {} },
+  });
+  const response = await gateway.fetch(
+    new Request("http://localhost/v1/audio/transcriptions", {
+      method: "POST",
+      headers: { authorization: "Bearer local-test" },
+      body: form,
+    }),
+  );
+  expect(response.status).toBe(429);
+  expect(response.headers.get("retry-after")).toBe("1");
+  expect(await response.json()).toEqual({ error: { code: "audio_lanes_exhausted" } });
+});
+
 test("LunaRoute recovers from transient failures and forwards the stream", async () => {
   const settings = config();
   const waits: number[] = [];

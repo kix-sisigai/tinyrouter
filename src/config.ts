@@ -216,6 +216,14 @@ const rawConfigSchema = z.strictObject({
       respect_retry_after: z.boolean().default(false),
       require_retry_after_for_429: z.boolean().default(false),
       startup_timeout_ms: z.number().int().min(1).max(3_600_000).optional(),
+      default_provider: z.string().regex(identifier).optional(),
+      passthrough: z
+        .strictObject({
+          provider: z.string().regex(identifier),
+          get: z.array(z.string().regex(/^\/v1\/[a-z0-9_-]+(?:\/[a-z0-9_-]+)*$/)).default([]),
+          post: z.array(z.string().regex(/^\/v1\/[a-z0-9_-]+(?:\/[a-z0-9_-]+)*$/)).default([]),
+        })
+        .optional(),
       // Opt in: `failures: 0` keeps routing purely a function of the current
       // request, with no dependence on what earlier requests did.
       circuit_breaker: z
@@ -298,6 +306,27 @@ function hostFromEnvironment(value: unknown, environment: Record<string, string 
 }
 
 function validateReferences(config: TinyRouterConfig): TinyRouterConfig {
+  const { default_provider: defaultProvider, passthrough } = config.routing;
+  if (defaultProvider !== undefined && !Object.hasOwn(config.providers, defaultProvider)) {
+    throw new ConfigError(`Default route references unknown provider '${defaultProvider}'.`);
+  }
+  if (passthrough !== undefined) {
+    if (
+      !Object.hasOwn(config.providers, passthrough.provider) ||
+      config.providers[passthrough.provider]?.type !== "openai-compatible"
+    ) {
+      throw new ConfigError("Passthrough requires a configured openai-compatible provider.");
+    }
+    if (passthrough.post.length > 0 && config.filters.length > 0) {
+      throw new ConfigError("Passthrough POST routes cannot be used with request filters.");
+    }
+    if (
+      passthrough.get.includes("/v1/budget") ||
+      passthrough.post.some((path) => path === "/v1/chat/completions" || path === "/v1/responses")
+    ) {
+      throw new ConfigError("Passthrough cannot replace budget, Chat Completions, or Responses routes.");
+    }
+  }
   for (const [route, targets] of Object.entries(config.routes)) {
     for (const target of targets) {
       const slash = target.indexOf("/");
