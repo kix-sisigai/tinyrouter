@@ -7,7 +7,7 @@ import { createRouteFilterChain, filtersForProvider } from "./filters.ts";
 import type { Metrics } from "./metrics.ts";
 import { type ProviderAdapter, unsupportedEndpoint } from "./providers/provider.ts";
 import { assertSupportedRequirements } from "./providers/requirements.ts";
-import { withStallTimeout } from "./sse.ts";
+import { waitForFirstByte, withStallTimeout } from "./sse.ts";
 import type {
   AttemptRecord,
   ChatCompletionRequest,
@@ -45,16 +45,19 @@ export interface Charge {
 
 export function parseRetryAfter(headers: Headers, now: number): number | undefined {
   const msHeader = headers.get("retry-after-ms");
-  if (msHeader !== null) {
+  if (msHeader !== null && msHeader.trim() !== "") {
     const ms = Number(msHeader);
     if (Number.isFinite(ms) && ms >= 0) return Math.round(ms);
   }
   const header = headers.get("retry-after");
-  if (header === null) return undefined;
+  if (header === null || header.trim() === "") return undefined;
   const seconds = Number(header);
   // A numeric value is a duration in seconds; a negative one is malformed and
   // must not fall through to date parsing, which would read it as a year.
-  if (Number.isFinite(seconds)) return seconds >= 0 ? Math.round(seconds * 1000) : undefined;
+  if (Number.isFinite(seconds)) {
+    const ms = Math.round(seconds * 1000);
+    return Number.isFinite(ms) && ms >= 0 ? ms : undefined;
+  }
   const date = Date.parse(header);
   if (!Number.isNaN(date)) return Math.max(0, date - now);
   return undefined;
@@ -155,6 +158,7 @@ function failureWithAttempts(error: GatewayError, attempts: AttemptRecord[]): Ga
     ...(error.param === undefined ? {} : { param: error.param }),
     retryable: error.retryable,
     ...(error.details === undefined ? {} : { details: error.details }),
+    ...(error.retryAfterMs === undefined ? {} : { retryAfterMs: error.retryAfterMs }),
     attempts,
     cause: error,
   });
@@ -294,6 +298,9 @@ export class Router {
     onCharge?: (charge: Charge) => void,
     options: { requirePrice?: boolean } = {},
   ): Promise<RoutedResponse> {
+    const routing = this.config.routing;
+    const deadline =
+      routing.startup_timeout_ms === undefined ? Infinity : performance.now() + routing.startup_timeout_ms;
     const targets = this.resolve(request.body.model);
     const attempts: AttemptRecord[] = [];
     const filteredByProvider = new Map<string, { request: RouteRequest; redactions: number }>();
@@ -398,18 +405,31 @@ export class Router {
       const stream = prompt.body.stream === true;
 
       let unsupported: GatewayError | undefined;
-      for (let retry = 0; retry <= this.config.routing.retries; retry += 1) {
+      for (let retry = 0; retry <= routing.retries; retry += 1) {
         const startedAt = performance.now();
+        if (startedAt >= deadline) {
+          throw failureWithAttempts(
+            lastError ??
+              new GatewayError({
+                message: "The gateway ran out of time to start an upstream response.",
+                status: 504,
+                type: "provider_timeout_error",
+              }),
+            attempts,
+          );
+        }
         const attemptNumber = retry + 1;
-        const hasRetry = retry < this.config.routing.retries;
+        const hasRetry = retry < routing.retries;
         const hasFallback = targetIndex < ordered.length - 1;
         let timedOut = false;
+        let receivedHeaders = false;
         const controller = new AbortController();
         // Once the provider has accepted the request it generates the answer,
         // and bills it, whether or not the client stays. Leaving no longer
         // aborts it then: its body is read on, within the drain bounds, so
         // what it cost is seen and charged.
         let accepted = false;
+        let servingBody = false;
         let drainTimer: ReturnType<typeof setTimeout> | undefined;
         const onCallerAbort = () => {
           if (!accepted) {
@@ -423,10 +443,11 @@ export class Router {
         };
         if (callerSignal.aborted) controller.abort(callerSignal.reason);
         else callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+        const attemptTimeout = Math.min(adapter.timeoutMs, deadline - startedAt);
         const timer = setTimeout(() => {
           timedOut = true;
-          controller.abort(new Error(`Provider response timeout after ${adapter.timeoutMs}ms.`));
-        }, adapter.timeoutMs);
+          controller.abort(new Error(`Provider response timeout after ${attemptTimeout}ms.`));
+        }, attemptTimeout);
 
         // Both ways an attempt can fail settle into this, so one path below
         // records, retries, and falls back from either of them.
@@ -459,10 +480,16 @@ export class Router {
             unsupported = caught;
             break;
           }
-          const upstreamResponse = await this.fetchFn(upstreamRequest);
-          const durationMs = Math.round(performance.now() - startedAt);
+          let upstreamResponse = await this.fetchFn(upstreamRequest);
+          controller.signal.throwIfAborted();
+          receivedHeaders = true;
+          const headersMs = Math.round(performance.now() - startedAt);
 
           if (upstreamResponse.ok) {
+            if (providerConfig?.type === "openai-compatible" && providerConfig.retry_before_first_byte) {
+              upstreamResponse = await waitForFirstByte(upstreamResponse, controller.signal);
+            }
+            const durationMs = Math.round(performance.now() - startedAt);
             accepted = true;
             const normalized =
               sent.endpoint === "chat"
@@ -491,6 +518,7 @@ export class Router {
               },
               (ended, usage, seen) => {
                 clearTimeout(drainTimer);
+                callerSignal.removeEventListener("abort", onCallerAbort);
                 // A client that leaves while a completion is being read aborts
                 // the upstream body, which surfaces as a failed read. That is
                 // the client's doing, not the provider's.
@@ -563,6 +591,7 @@ export class Router {
               },
               this.drain,
             );
+            servingBody = true;
             const succeeded = () => {
               attempts.push({
                 target: target.label,
@@ -638,7 +667,13 @@ export class Router {
           // classified from the status alone.
           const error = await adapter.parseError(upstreamResponse);
           clearTimeout(timer);
-          const canMove = this.config.routing.retry_statuses.includes(upstreamResponse.status);
+          callerSignal.throwIfAborted();
+          const retryAfterMs = parseRetryAfter(upstreamResponse.headers, Date.now());
+          const canMove =
+            routing.retry_statuses.includes(upstreamResponse.status) &&
+            (upstreamResponse.status !== 429 ||
+              !routing.require_retry_after_for_429 ||
+              retryAfterMs !== undefined);
           // A server error is a provider failure whether or not the operator
           // wants it retried. A 4xx is the client's problem and proves the
           // provider is alive, so it clears earlier failures - unless this
@@ -648,10 +683,10 @@ export class Router {
           failure = {
             error,
             canMove,
-            durationMs,
+            durationMs: headersMs,
             status: upstreamResponse.status,
             metricStatus: String(upstreamResponse.status),
-            retryAfterMs: parseRetryAfter(upstreamResponse.headers, Date.now()),
+            retryAfterMs,
           };
         } catch (caught) {
           clearTimeout(timer);
@@ -676,7 +711,9 @@ export class Router {
               : new GatewayError({
                   message: timedOut
                     ? `Provider '${target.providerId}' timed out before completing its response.`
-                    : `Could not reach provider '${target.providerId}'.`,
+                    : receivedHeaders
+                      ? `Provider '${target.providerId}' broke off its response before sending a body.`
+                      : `Could not reach provider '${target.providerId}'.`,
                   status: timedOut ? 504 : 502,
                   type: timedOut ? "provider_timeout_error" : "provider_error",
                   retryable: true,
@@ -693,24 +730,46 @@ export class Router {
                 ? String(error.status)
                 : "network_error",
           };
+        } finally {
+          if (!servingBody) {
+            clearTimeout(drainTimer);
+            callerSignal.removeEventListener("abort", onCallerAbort);
+          }
         }
 
+        if (failure.retryAfterMs !== undefined && failure.canMove) {
+          failure.error = new GatewayError({
+            ...failure.error,
+            message: failure.error.message,
+            retryAfterMs: failure.retryAfterMs,
+            cause: failure.error,
+          });
+        }
         lastError = failure.error;
-        const willRetry = failure.canMove && hasRetry;
-        const backoffMs = willRetry
-          ? retryBackoffMs({
-              attempt: retry,
-              initialMs: this.config.routing.backoff_initial_ms,
-              maxMs: this.config.routing.backoff_max_ms,
-              retryAfterMs: failure.retryAfterMs,
-            })
-          : 0;
+        const retryDelay =
+          failure.canMove && hasRetry
+            ? retryBackoffMs({
+                attempt: retry,
+                initialMs: routing.backoff_initial_ms,
+                maxMs: routing.backoff_max_ms,
+                retryAfterMs: failure.retryAfterMs,
+              })
+            : 0;
+        const delay = routing.respect_retry_after
+          ? Math.max(retryDelay, failure.retryAfterMs ?? 0)
+          : retryDelay;
+        const remaining = deadline - performance.now();
+        const willRetry = failure.canMove && hasRetry && delay < remaining;
+        const backoffMs = willRetry ? delay : 0;
         attempts.push({
           target: target.label,
           attempt: attemptNumber,
           ...(failure.status === undefined ? {} : { status: failure.status }),
           durationMs: failure.durationMs,
-          outcome: attemptOutcome({ canRetry: willRetry, hasFallback: failure.canMove && hasFallback }),
+          outcome: attemptOutcome({
+            canRetry: willRetry,
+            hasFallback: failure.canMove && hasFallback && remaining > 0,
+          }),
           errorType: failure.error.type,
           ...(backoffMs > 0 ? { retryDelayMs: backoffMs } : {}),
           ...redacted,

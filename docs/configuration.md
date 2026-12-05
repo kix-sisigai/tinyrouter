@@ -99,6 +99,10 @@ A client that disconnects or cancels — the stop button in a chat UI, a closed 
 
 When `retries` is greater than zero, TinyRouter waits before retrying the same target: the provider's `Retry-After` (or `retry-after-ms`) when it sends one, otherwise an exponentially growing jittered delay starting at `backoff_initial_ms`. Either way a single wait never exceeds `backoff_max_ms`, so a provider announcing a long cooldown cannot hold a client request hostage, and a disconnecting client cancels the wait. Falling back to a different target is always immediate — its capacity is unrelated to the failure that triggered the fallback. Set `backoff_max_ms: 0` to restore immediate retries.
 
+`retries` accepts 0 to 12 retries per target. Set `respect_retry_after: true` to allow the provider's delay to exceed `backoff_max_ms`. If the delay would exceed the remaining `startup_timeout_ms`, the router skips that retry. Set `require_retry_after_for_429: true` when the upstream uses the header to distinguish temporary throttling from permanent 429s.
+
+`startup_timeout_ms` bounds time spent starting a response across attempts and backoff. It defaults to no overall startup limit. For `openai-compatible` providers, `retry_before_first_byte: true` also waits for the first nonempty body chunk within the attempt's startup timeout. An empty, broken, or stalled body before that chunk can trigger a new attempt. After that chunk arrives, the provider's normal body idle timeout applies.
+
 Use `tinyrouter --check --config tinyrouter.yaml` to validate a file. `--print-config` shows the resolved configuration with API keys redacted.
 
 # Prices and cost

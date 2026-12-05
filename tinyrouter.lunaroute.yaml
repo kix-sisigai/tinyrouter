@@ -1,0 +1,28 @@
+server:
+  host: 127.0.0.1
+  port: 8080
+  api_key: "${TINYROUTER_API_KEY}"
+  protect_observability: true
+  idle_timeout_seconds: 0
+
+routing:
+  retries: 9
+  retry_statuses: [408, 429, 500, 502, 503, 504, 529]
+  backoff_initial_ms: 500
+  backoff_max_ms: 15000
+  respect_retry_after: true
+  require_retry_after_for_429: true
+  startup_timeout_ms: 1200000
+
+providers:
+  lunaroute:
+    type: openai-compatible
+    base_url: https://gw.lunaroute.com/v1
+    api_key: "${LUNAROUTE_API_KEY}"
+    timeout_ms: 270000
+    stream_usage: forward
+    retry_before_first_byte: true
+
+routes:
+  glm-5.3:
+    - lunaroute/glm-5.3

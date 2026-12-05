@@ -21,6 +21,7 @@ export class GatewayError extends Error {
   readonly param?: string;
   readonly retryable: boolean;
   readonly details?: JsonValue;
+  readonly retryAfterMs?: number;
   readonly attempts?: AttemptRecord[];
 
   constructor(options: {
@@ -31,6 +32,7 @@ export class GatewayError extends Error {
     param?: string;
     retryable?: boolean;
     details?: JsonValue;
+    retryAfterMs?: number;
     attempts?: AttemptRecord[];
     cause?: unknown;
   }) {
@@ -42,6 +44,7 @@ export class GatewayError extends Error {
     if (options.code !== undefined) this.code = options.code;
     if (options.param !== undefined) this.param = options.param;
     if (options.details !== undefined) this.details = options.details;
+    if (options.retryAfterMs !== undefined) this.retryAfterMs = options.retryAfterMs;
     if (options.attempts !== undefined) this.attempts = options.attempts;
   }
 }
@@ -74,6 +77,9 @@ export function errorResponse(error: GatewayError, requestId?: string): Response
     status: error.status,
     headers: {
       "cache-control": "no-store",
+      ...(error.retryAfterMs === undefined
+        ? {}
+        : { "retry-after": String(Math.ceil(error.retryAfterMs / 1000)) }),
       ...(requestId === undefined ? {} : { "x-request-id": requestId }),
     },
   });

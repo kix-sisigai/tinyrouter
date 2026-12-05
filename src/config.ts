@@ -81,6 +81,7 @@ const providerSchema = z.discriminatedUnion("type", [
     // only what the client sent; its streams then count as usage_missing
     // unless the client asked, or the server reports usage unasked.
     stream_usage: z.enum(["request", "forward"]).default("request"),
+    retry_before_first_byte: z.boolean().default(false),
   }),
   z.strictObject({
     type: z.literal("anthropic"),
@@ -206,12 +207,15 @@ const rawConfigSchema = z.strictObject({
     .prefault({}),
   routing: z
     .strictObject({
-      retries: z.number().int().min(0).max(3).default(0),
+      retries: z.number().int().min(0).max(12).default(0),
       // 529 is Anthropic's overloaded_error; without it an overloaded target
       // would neither retry nor fall back.
       retry_statuses: z.array(z.number().int().min(400).max(599)).default([429, 500, 502, 503, 504, 529]),
       backoff_initial_ms: z.number().int().min(0).max(10_000).default(200),
       backoff_max_ms: z.number().int().min(0).max(30_000).default(2_000),
+      respect_retry_after: z.boolean().default(false),
+      require_retry_after_for_429: z.boolean().default(false),
+      startup_timeout_ms: z.number().int().min(1).max(3_600_000).optional(),
       // Opt in: `failures: 0` keeps routing purely a function of the current
       // request, with no dependence on what earlier requests did.
       circuit_breaker: z

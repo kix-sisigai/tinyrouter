@@ -9,6 +9,7 @@
   "scripts": {
     "dev": "bun --watch src/main.ts --config tinyrouter.yaml",
     "start": "bun src/main.ts --config tinyrouter.yaml",
+    "start:lunaroute": "bun src/main.ts --config tinyrouter.lunaroute.yaml",
     "check": "tsc --noEmit",
     "lint": "biome ci .",
     "lint:fix": "biome check --write .",

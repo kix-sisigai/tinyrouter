@@ -7,6 +7,43 @@ export interface SseEvent {
 
 const encoder = new TextEncoder();
 
+// Hold a successful status until the body starts, then replay the first
+// chunk and hand the same reader off to the downstream consumer.
+export async function waitForFirstByte(response: Response, signal: AbortSignal): Promise<Response> {
+  signal.throwIfAborted();
+  const reader = response.body?.getReader();
+  if (reader === undefined) throw new Error("Upstream response has no body.");
+
+  const cancel = (reason: unknown) => reader.cancel(reason).catch(() => {});
+  const abort = () => void cancel(signal.reason);
+  signal.addEventListener("abort", abort, { once: true });
+  try {
+    let chunk = await reader.read();
+    while (!chunk.done && chunk.value.byteLength === 0) chunk = await reader.read();
+    signal.throwIfAborted();
+    if (chunk.done) throw new Error("Upstream closed before sending a response body.");
+    return new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(chunk.value);
+        },
+        async pull(controller) {
+          const next = await reader.read();
+          if (next.done) controller.close();
+          else controller.enqueue(next.value);
+        },
+        cancel,
+      }),
+      { status: response.status, statusText: response.statusText, headers: response.headers },
+    );
+  } catch (error) {
+    void cancel(error);
+    throw error;
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+}
+
 export function formatSse(data: JsonValue, event?: string): Uint8Array {
   const prefix = event === undefined ? "" : `event: ${event}\n`;
   const payload = typeof data === "string" ? data : JSON.stringify(data);
@@ -37,8 +74,7 @@ export function withStallTimeout(
       const stalled = new Promise<"stalled">((resolve) => {
         timer = setTimeout(() => resolve("stalled"), timeoutMs);
       });
-      const result = await Promise.race([reader.read(), stalled]);
-      clear();
+      const result = await Promise.race([reader.read(), stalled]).finally(clear);
 
       if (result === "stalled") {
         // Release the upstream connection first, then tell the client. A
